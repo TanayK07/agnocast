@@ -1,0 +1,98 @@
+name: verify-tracepoint-noipa
+
+# Throwaway check for #1721: build libagnocast.so like the build farm (dpkg-buildflags, LTO,
+# CMAKE_BUILD_TYPE=None) from main and from the patched branch, and list which
+# ros_trace_agnocast_* calls survive inside the library.
+
+on:
+  push:
+    branches: [verify/tracepoint-noipa]
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    runs-on: ubuntu-latest
+    container: ros:${{ matrix.distro }}-ros-base
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patched
+      - uses: actions/checkout@v4
+        with:
+          repository: autowarefoundation/agnocast
+          ref: d517d14be8415b19c3cb27204baf654da5f65744
+          path: base
+      - name: deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends binutils dpkg-dev
+          rosdep update --rosdistro "$ROS_DISTRO"
+          rosdep install -y --rosdistro "$ROS_DISTRO" --ignore-src --skip-keys glog \
+            --from-paths patched/src
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          colcon build --base-paths patched/src --build-base build_deps --install-base install_deps \
+            --packages-up-to agnocastlib --packages-skip agnocastlib \
+            --cmake-args -DBUILD_TESTING=OFF
+      - name: build libagnocast.so (base and patched, bloom debian/rules flags)
+        run: |
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          source install_deps/setup.bash
+          # bloom's debian/rules: dh --buildsystem=cmake with dpkg-buildflags, `export LDFLAGS=`
+          # and DEB_CXXFLAGS_MAINT_APPEND=-DNDEBUG; dh_auto_configure passes CMAKE_BUILD_TYPE=None.
+          # CMake also puts CMAKE_CXX_FLAGS (with -flto=auto) on the link line, so the link is LTO.
+          export DEB_CXXFLAGS_MAINT_APPEND=-DNDEBUG
+          cf="$(dpkg-buildflags --get CFLAGS) $(dpkg-buildflags --get CPPFLAGS)"
+          cxf="$(dpkg-buildflags --get CXXFLAGS) $(dpkg-buildflags --get CPPFLAGS)"
+          echo "gcc: $(gcc --version | head -1)"
+          echo "CFLAGS: $cf"
+          echo "CXXFLAGS: $cxf"
+          # mode farm: as released. mode empty: the wrappers compiled with empty bodies, as in
+          # 2.3.4 on jazzy before #1511 (only the .c file sees CFLAGS, the C++ callers are unchanged).
+          for v in base patched; do
+            for m in farm empty; do
+              extra=""; [ "$m" = empty ] && extra="-DTRACETOOLS_TRACEPOINTS_EXCLUDED"
+              CFLAGS="$cf $extra" CXXFLAGS="$cxf" LDFLAGS="" \
+                cmake -S $v/src/agnocastlib -B b_${v}_$m -DCMAKE_BUILD_TYPE=None -DBUILD_TESTING=OFF > /dev/null
+              cmake --build b_${v}_$m -j"$(nproc)" --target agnocast > build_${v}_$m.log 2>&1 || { tail -50 build_${v}_$m.log; exit 1; }
+              echo "built $v/$m"
+            done
+          done
+      - name: in-library calls to ros_trace_agnocast_*
+        run: |
+          hooks="init node_init publisher_init subscription_init timer_init add_callback_group publish create_callable create_timer_callable callable_start callable_end take construct_executor"
+          builds="base_farm patched_farm base_empty patched_empty"
+          for b in $builds; do
+            so=b_$b/libagnocast.so
+            readelf -rW "$so" > rel_$b.txt
+            objdump -d --no-show-raw-insn "$so" > dis_$b.txt
+          done
+          {
+            echo "### $ROS_DISTRO: calls to ros_trace_agnocast_* from inside libagnocast.so"
+            echo
+            echo "plt = call sites through the PLT (interposable), direct = call sites bound inside the library, JUMP_SLOT = relocation present"
+            echo
+            echo "| hook | main farm | patched farm | main empty bodies | patched empty bodies |"
+            echo "|---|---|---|---|---|"
+          } > table.md
+          bad=0
+          for h in $hooks; do
+            s="ros_trace_agnocast_$h"
+            row="| $h"
+            for b in $builds; do
+              plt=$(grep -cE "(call|jmp) +[0-9a-f]+ <$s@plt>" dis_$b.txt || true)
+              dir=$(grep -cE "(call|jmp) +[0-9a-f]+ <$s>" dis_$b.txt || true)
+              js=$(grep -cE "JUMP_SLOT .* $s \+" rel_$b.txt || true)
+              row="$row | plt $plt, direct $dir, JUMP_SLOT $js"
+              case $b in patched_*) if [ "$dir" -gt 0 ] || { [ "$plt" -eq 0 ] && [ "$h" != take ]; }; then bad=1; fi;; esac
+            done
+            echo "$row |" >> table.md
+          done
+          cat table.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $bad
